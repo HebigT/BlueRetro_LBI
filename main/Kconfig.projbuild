@@ -18,6 +18,32 @@ menu "BlueRetro"
             relay held its own state and did not need this. An adapter with
             no stored state yet comes up on.
 
+    config BLUERETRO_FIXED_PORTS
+        bool "Give each controller the same console port every time"
+        default y
+        help
+            Remember which port each controller ended up on and put it back
+            there whenever it reconnects, whatever order the controllers are
+            switched on in. A port stays reserved for its controller while
+            that controller is off, so a second controller switched on alone
+            drives port 2, not port 1.
+
+            The first port a controller works on becomes its port. Forgetting
+            its pairing, from the GameCube companion app or a factory reset,
+            frees it.
+
+            Without this, ports are handed out in connection order, as
+            upstream does.
+
+    config BLUERETRO_PORT_RUMBLE
+        bool "Rumble the port number when a controller connects"
+        default y
+        help
+            About a second after a controller finishes connecting, pulse its
+            rumble once per port number: once for port 1, twice for port 2,
+            and so on. Controllers without rumble, or whose rumble the adapter
+            does not drive, simply stay still.
+
     config BLUERETRO_IO0_QDP_PWR_OFF
         bool "Power the console off on an IO0 quick double press"
         depends on BLUERETRO_HW2

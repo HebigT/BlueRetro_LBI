@@ -4,6 +4,7 @@
  */
 
 #include <stdio.h>
+#include <stdbool.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/ringbuf.h>
@@ -26,6 +27,18 @@
 /* Generous on purpose. Dropping a controller that is merely slow to initialise
  * is far worse than letting a phone sit on a port a few seconds longer. */
 #define BT_CONN_WATCHDOG_US (10 * 1000 * 1000)
+
+/* BR/EDR gets longer: its init is SDP, then two L2CAP channels, then the HID
+ * handshake, where BLE only has GATT discovery to get through. */
+#define BT_CONN_WATCHDOG_BREDR_US (15 * 1000 * 1000)
+
+/* Inquiry cycles the pairing window stays open after a controller connects,
+ * each 10-13 s with the periodic inquiry parameters below. A newly paired
+ * controller pushes the end out to at least this far away, so pairing four in
+ * a row is not a race against one window. A paired controller reconnecting
+ * pulls the end in to at most this far away, so the window opened by itself at
+ * power on still closes soon after the first pad comes back. */
+#define BT_INQUIRY_EXTEND 3
 
 typedef void (*bt_cmd_func_t)(void *param);
 
@@ -73,7 +86,24 @@ static uint32_t inquiry_override = 0;
 static RingbufHandle_t randq_hdl, encryptq_hdl;
 static char local_name[24] = "BlueRetro";
 
+/* The device each connection command is for, while that command is in flight.
+ *
+ * A slot is claimed before the command goes out. If the controller refuses the
+ * command outright (BT_HCI_EVT_CMD_STATUS with an error, eg. because another
+ * Create Connection is still pending) no connection complete event ever follows,
+ * so nothing else would ever release that slot: it stayed claimed until the
+ * adapter rebooted, its port dead, every later pad pushed one port along, and
+ * BLE advertising off for good because a device still looked active. */
+static struct bt_dev *pend_connect_dev = NULL;
+static struct bt_dev *pend_accept_dev = NULL;
+static struct bt_dev *pend_le_conn_dev = NULL;
+
 static void bt_hci_cmd(uint16_t opcode, uint32_t cp_len);
+static void bt_hci_le_scan_restore(void);
+static void bt_hci_adv_restore(void);
+static void bt_hci_release_unconnected(struct bt_dev *device, bool is_le);
+static void bt_hci_pair_window_on_connect(bool reconnect);
+static bool bt_hci_ports_full(void);
 //static void bt_hci_cmd_inquiry(void *cp);
 //static void bt_hci_cmd_inquiry_cancel(void *cp);
 static void bt_hci_cmd_periodic_inquiry(void *cp);
@@ -146,6 +176,7 @@ static void bt_hci_cmd_le_set_scan_param_active(void);
 static void bt_hci_cmd_le_set_scan_param_passive(void);
 static void bt_hci_cmd_le_set_scan_enable(uint32_t enable);
 static void bt_hci_cmd_le_create_conn(void *bdaddr_le);
+static void bt_hci_cmd_le_create_conn_cancel(void);
 static void bt_hci_cmd_le_read_wl_size(void *cp);
 static void bt_hci_cmd_le_clear_wl(void *cp);
 static void bt_hci_cmd_le_add_dev_to_wl(void *bdaddr_le);
@@ -937,6 +968,12 @@ static void bt_hci_cmd_le_create_conn(void *bdaddr_le) {
     bt_hci_cmd(BT_HCI_OP_LE_CREATE_CONN, sizeof(*le_create_conn));
 }
 
+static void bt_hci_cmd_le_create_conn_cancel(void) {
+    printf("# %s\n", __FUNCTION__);
+
+    bt_hci_cmd(BT_HCI_OP_LE_CREATE_CONN_CANCEL, 0);
+}
+
 static void bt_hci_cmd_le_read_wl_size(void *cp) {
     printf("# %s\n", __FUNCTION__);
 
@@ -1047,12 +1084,22 @@ static void bt_hci_le_meta_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
                 (struct bt_hci_evt_le_conn_complete *)(bt_hci_evt_pkt->evt_data + sizeof(struct bt_hci_evt_le_meta_event));
             printf("# BT_HCI_EVT_LE_CONN_COMPLETE\n");
             bt_host_get_dev_from_bdaddr(le_conn_complete->peer_addr.a.val, &device);
+            /* A cancelled Create Connection completes with an error and no
+             * meaningful peer address, so it can only be matched up by being
+             * the one in flight. */
+            if (device == NULL && le_conn_complete->status && pend_le_conn_dev) {
+                device = pend_le_conn_dev;
+            }
+            if (device && device == pend_le_conn_dev) {
+                pend_le_conn_dev = NULL;
+            }
             if (device) {
                 if (le_conn_complete->status) {
                     device->pkt_retry++;
                     printf("# dev: %ld error: 0x%02X\n", device->ids.id, le_conn_complete->status);
                     if (!atomic_test_bit(&device->flags, BT_DEV_PAGE) && device->pkt_retry < BT_MAX_RETRY) {
-                        bt_hci_cmd_le_create_conn((void *)&le_conn_complete->peer_addr);
+                        pend_le_conn_dev = device;
+                        bt_hci_cmd_le_create_conn((void *)&device->le_remote_bdaddr);
                     }
                     else {
                         bt_host_reset_dev(device);
@@ -1060,16 +1107,16 @@ static void bt_hci_le_meta_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
                             bt_hci_start_inquiry();;
                         }
                         else {
-                            bt_hci_cmd_le_set_scan_enable(0);
-                            bt_hci_cmd_le_set_scan_param_passive();
-                            bt_hci_cmd_le_set_scan_enable(1);
+                            bt_hci_le_scan_restore();
                         }
+                        bt_hci_adv_restore();
                     }
                 }
                 else {
                     struct bt_smp_encrypt_info encrypt_info = {0};
                     struct bt_smp_master_ident master_ident = {0};
-                    bt_nb_inquiry = BT_INQUIRY_MAX;
+                    bt_hci_pair_window_on_connect(
+                        bt_host_load_le_ltk(&device->le_remote_bdaddr, NULL, NULL) == 0);
                     device->acl_handle = le_conn_complete->handle;
                     device->pkt_retry = 0;
                     printf("dev: %ld acl_handle: 0x%04X\n", device->ids.id, device->acl_handle);
@@ -1156,8 +1203,8 @@ connect:
                     goto skip;
                 }
                 bt_host_get_dev_from_bdaddr(le_adv_report->adv_info[0].addr.a.val, &device);
-                if (device == NULL) {
-                    (void)bt_host_get_new_dev(&device);
+                if (device == NULL && pend_le_conn_dev == NULL) {
+                    (void)bt_host_get_new_dev_for(le_adv_report->adv_info[0].addr.a.val, &device);
                     if (device) {
                         bt_host_reset_dev(device);
                         memcpy((uint8_t *)&device->le_remote_bdaddr, (uint8_t *)&le_adv_report->adv_info[0].addr, sizeof(device->le_remote_bdaddr));
@@ -1166,6 +1213,11 @@ connect:
                         atomic_set_bit(&device->flags, BT_DEV_DEVICE_FOUND);
                         bt_hci_cmd_le_set_scan_enable(0);
                         bt_hci_cmd_le_set_adv_disable(NULL);
+                        pend_le_conn_dev = device;
+                        /* LE Create Connection has no timeout of its own: a
+                         * device that stops advertising leaves it pending, the
+                         * slot claimed and scanning off, forever. */
+                        bt_hci_arm_conn_watchdog(device);
                         bt_hci_cmd_le_create_conn((void *)&le_adv_report->adv_info[0].addr);
                         printf("LE ADV dev: %ld type: %ld bdaddr: %02X - %02X:%02X:%02X:%02X:%02X:%02X\n", device->ids.id, device->ids.type, device->le_remote_bdaddr.type,
                             device->remote_bdaddr[5], device->remote_bdaddr[4], device->remote_bdaddr[3],
@@ -1297,6 +1349,67 @@ void bt_hci_start_inquiry(void) {
     }
 }
 
+/* Back to scanning the way the current mode wants: actively while pairing, so
+ * new BLE pads are seen, passively otherwise, for paired ones coming back. */
+static void bt_hci_le_scan_restore(void) {
+    bt_hci_cmd_le_set_scan_enable(0);
+    if (inquiry_state) {
+        bt_hci_cmd_le_set_scan_param_active();
+    }
+    else {
+        bt_hci_cmd_le_set_scan_param_passive();
+    }
+    bt_hci_cmd_le_set_scan_enable(1);
+}
+
+/* Advertising is what the web config and OTA pages find the adapter by. It is
+ * switched off while any controller is connected or connecting, so it has to
+ * come back on every path that leaves the adapter with none. */
+static void bt_hci_adv_restore(void) {
+    struct bt_dev *device = NULL;
+
+    if (bt_host_get_active_dev(&device) == BT_NONE) {
+        bt_hci_cmd_le_set_adv_enable(NULL);
+    }
+}
+
+/* A slot claimed for a connection that never came to exist. */
+static void bt_hci_release_unconnected(struct bt_dev *device, bool is_le) {
+    struct bt_dev *active = NULL;
+
+    printf("# dev: %ld connect refused, releasing slot\n", device->ids.id);
+    bt_mon_log(true, "dev: %ld connect refused, releasing slot\n", device->ids.id);
+
+    bt_host_reset_dev(device);
+    if (is_le) {
+        /* Scanning was stopped for the connect attempt. */
+        bt_hci_le_scan_restore();
+    }
+    if (bt_host_get_active_dev(&active) == BT_NONE
+            && config.global_cfg.inquiry_mode == INQ_AUTO && !inquiry_state) {
+        bt_hci_start_inquiry();
+    }
+    bt_hci_adv_restore();
+}
+
+static void bt_hci_pair_window_on_connect(bool reconnect) {
+    const uint32_t open_until = BT_INQUIRY_MAX - BT_INQUIRY_EXTEND;
+
+    if (reconnect) {
+        if (bt_nb_inquiry < open_until) {
+            bt_nb_inquiry = open_until;
+        }
+    }
+    else if (bt_nb_inquiry > open_until) {
+        bt_nb_inquiry = open_until;
+    }
+}
+
+/* Every port has a working controller: nothing left to pair for. */
+static bool bt_hci_ports_full(void) {
+    return bt_host_get_flag_dev_cnt(BT_DEV_HID_INIT_DONE) >= hw_config.port_cnt;
+}
+
 void bt_hci_stop_inquiry(void) {
     bt_hci_cmd_exit_periodic_inquiry(NULL);
     bt_hci_cmd_le_set_scan_enable(0);
@@ -1339,13 +1452,33 @@ static void bt_hci_conn_watchdog(void *arg) {
         return;
     }
 
+    if (device == pend_le_conn_dev) {
+        /* Never connected, so there is nothing to disconnect. Cancelling makes
+         * the controller complete the attempt with an error, and the retry
+         * count set here makes that completion release the slot rather than
+         * try again. */
+        printf("# dev: %ld LE connect never completed, cancelling\n", device->ids.id);
+        bt_mon_log(true, "dev: %ld LE connect never completed, cancelling\n", device->ids.id);
+        device->pkt_retry = BT_MAX_RETRY;
+        bt_hci_cmd_le_create_conn_cancel();
+        return;
+    }
+    if (device == pend_connect_dev || device == pend_accept_dev) {
+        /* BR/EDR paging has its own timeout and always completes. */
+        return;
+    }
+
     printf("# dev: %ld stalled before HID init, releasing slot\n", device->ids.id);
     bt_mon_log(true, "dev: %ld stalled before HID init, releasing slot\n", device->ids.id);
 
     /* Disconnecting alone races: it completes asynchronously, and a real
      * controller advertising inside that window still finds the slot taken.
-     * Remember the address so we stop answering it at all. */
-    bt_host_le_pair_failed(&device->le_remote_bdaddr);
+     * Remember the address so we stop answering it at all. BLE only: that
+     * list is only consulted for advertisers, and a BR/EDR pad that stalled
+     * once (out of range, battery dying) should be welcome back. */
+    if (atomic_test_bit(&device->flags, BT_DEV_IS_BLE)) {
+        bt_host_le_pair_failed(&device->le_remote_bdaddr);
+    }
     bt_hci_disconnect(device);
 }
 
@@ -1360,7 +1493,16 @@ void bt_hci_arm_conn_watchdog(struct bt_dev *device) {
         esp_timer_create(&timer_args, (esp_timer_handle_t *)&device->conn_timer_hdl);
     }
     if (device->conn_timer_hdl) {
-        esp_timer_start_once(device->conn_timer_hdl, BT_CONN_WATCHDOG_US);
+        uint64_t timeout_us = BT_CONN_WATCHDOG_BREDR_US;
+
+        if (atomic_test_bit(&device->flags, BT_DEV_IS_BLE) || device == pend_le_conn_dev) {
+            timeout_us = BT_CONN_WATCHDOG_US;
+        }
+        /* Armed once when an LE connect goes out and again when it completes;
+         * starting a timer that is already running fails, which would leave the
+         * first deadline in place. */
+        esp_timer_stop(device->conn_timer_hdl);
+        esp_timer_start_once(device->conn_timer_hdl, timeout_us);
     }
 }
 
@@ -1440,7 +1582,8 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
         case BT_HCI_EVT_INQUIRY_COMPLETE:
             printf("# BT_HCI_EVT_INQUIRY_COMPLETE\n");
             bt_nb_inquiry++;
-            if (bt_host_get_active_dev(&device) > -1 && bt_nb_inquiry > BT_INQUIRY_MAX) {
+            if (bt_host_get_active_dev(&device) > -1
+                    && (bt_nb_inquiry > BT_INQUIRY_MAX || bt_hci_ports_full())) {
                 bt_hci_stop_inquiry();
             }
             break;
@@ -1453,14 +1596,23 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
             printf("# Number of responce: %d\n", inquiry_result->num_reports);
             for (uint8_t i = 1; i <= inquiry_result->num_reports; i++) {
                 bt_host_get_dev_from_bdaddr((uint8_t *)inquiry_result + 1, &device);
+                if (device == NULL && pend_connect_dev) {
+                    /* One outgoing connection at a time. Two controllers in
+                     * pairing mode together used to get a Create Connection
+                     * each, back to back, and the second one could be refused.
+                     * This one answers again on the next inquiry pass. */
+                    printf("# Inquiry: connect in flight, leaving this one for the next pass\n");
+                    break;
+                }
                 if (device == NULL) {
-                    (void)bt_host_get_new_dev(&device);
+                    (void)bt_host_get_new_dev_for((uint8_t *)inquiry_result + 1, &device);
                     if (device) {
                         bt_host_reset_dev(device);
                         memcpy(device->remote_bdaddr, (uint8_t *)inquiry_result + 1, sizeof(device->remote_bdaddr));
                         device->ids.type = BT_HID_GENERIC;
                         bt_l2cap_init_dev_scid(device);
                         atomic_set_bit(&device->flags, BT_DEV_DEVICE_FOUND);
+                        pend_connect_dev = device;
                         bt_hci_cmd_connect(device->remote_bdaddr);
                         printf("Inquiry dev: %ld type: %ld bdaddr: %02X:%02X:%02X:%02X:%02X:%02X\n", device->ids.id, device->ids.type,
                             device->remote_bdaddr[5], device->remote_bdaddr[4], device->remote_bdaddr[3],
@@ -1480,10 +1632,17 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
             printf("# BT_HCI_EVT_CONN_COMPLETE\n");
             bt_host_get_dev_from_bdaddr(conn_complete->bdaddr.val, &device);
             if (device) {
+                if (device == pend_connect_dev) {
+                    pend_connect_dev = NULL;
+                }
+                if (device == pend_accept_dev) {
+                    pend_accept_dev = NULL;
+                }
                 if (conn_complete->status) {
                     device->pkt_retry++;
                     printf("# dev: %ld error: 0x%02X\n", device->ids.id, conn_complete->status);
                     if (!atomic_test_bit(&device->flags, BT_DEV_PAGE) && device->pkt_retry < BT_MAX_RETRY) {
+                        pend_connect_dev = device;
                         bt_hci_cmd_connect(device->remote_bdaddr);
                     }
                     else {
@@ -1494,9 +1653,14 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
                     }
                 }
                 else {
-                    bt_nb_inquiry = BT_INQUIRY_MAX;
+                    /* Paged in by the controller itself: a paired pad coming
+                     * back. Found by inquiry: one being paired now. */
+                    bt_hci_pair_window_on_connect(atomic_test_bit(&device->flags, BT_DEV_PAGE));
                     device->acl_handle = conn_complete->handle;
                     device->pkt_retry = 0;
+                    /* BLE always had this; BR/EDR did not, so a classic pad
+                     * that connected and then stalled held its port forever. */
+                    bt_hci_arm_conn_watchdog(device);
                     printf("dev: %ld acl_handle: 0x%04X\n", device->ids.id, device->acl_handle);
                     bt_mon_log(true, "dev: %ld acl_handle: 0x%04X\n", device->ids.id, device->acl_handle);
                     bt_hci_cmd_le_set_adv_disable(NULL);
@@ -1514,7 +1678,7 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
             printf("# BT_HCI_EVT_CONN_REQUEST\n");
             bt_host_get_dev_from_bdaddr(conn_request->bdaddr.val, &device);
             if (device == NULL) {
-                (void)bt_host_get_new_dev(&device);
+                (void)bt_host_get_new_dev_for(conn_request->bdaddr.val, &device);
                 if (device) {
                     bt_host_reset_dev(device);
                     memcpy(device->remote_bdaddr, (void *)&conn_request->bdaddr, sizeof(device->remote_bdaddr));
@@ -1522,6 +1686,7 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
                     bt_l2cap_init_dev_scid(device);
                     atomic_set_bit(&device->flags, BT_DEV_DEVICE_FOUND);
                     atomic_set_bit(&device->flags, BT_DEV_PAGE);
+                    pend_accept_dev = device;
                     bt_hci_cmd_accept_conn_req(device->remote_bdaddr);
                     printf("Page dev: %ld type: %ld bdaddr: %02X:%02X:%02X:%02X:%02X:%02X\n", device->ids.id, device->ids.type,
                         device->remote_bdaddr[5], device->remote_bdaddr[4], device->remote_bdaddr[3],
@@ -1895,6 +2060,32 @@ void bt_hci_evt_hdlr(struct bt_hci_pkt *bt_hci_evt_pkt) {
             printf("# BT_HCI_EVT_CMD_STATUS\n");
             if (cmd_status->status) {
                 printf("# opcode: 0x%04X error: 0x%02X\n", cmd_status->opcode, cmd_status->status);
+                bt_mon_log(true, "opcode: 0x%04X error: 0x%02X\n", cmd_status->opcode, cmd_status->status);
+                /* Refused outright: no completion event will follow, so the
+                 * slot claimed for it is released here or never. */
+                switch (cmd_status->opcode) {
+                    case BT_HCI_OP_CONNECT:
+                        if (pend_connect_dev) {
+                            device = pend_connect_dev;
+                            pend_connect_dev = NULL;
+                            bt_hci_release_unconnected(device, false);
+                        }
+                        break;
+                    case BT_HCI_OP_ACCEPT_CONN_REQ:
+                        if (pend_accept_dev) {
+                            device = pend_accept_dev;
+                            pend_accept_dev = NULL;
+                            bt_hci_release_unconnected(device, false);
+                        }
+                        break;
+                    case BT_HCI_OP_LE_CREATE_CONN:
+                        if (pend_le_conn_dev) {
+                            device = pend_le_conn_dev;
+                            pend_le_conn_dev = NULL;
+                            bt_hci_release_unconnected(device, true);
+                        }
+                        break;
+                }
             }
             break;
         }

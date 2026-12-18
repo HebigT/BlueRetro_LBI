@@ -174,6 +174,7 @@ void bt_host_le_pair_ok(bt_addr_le_t *addr);
 uint32_t bt_host_le_is_pair_failed(bt_addr_le_t *addr);
 void bt_host_le_pair_fail_clear(void);
 int32_t bt_host_get_new_dev(struct bt_dev **device);
+int32_t bt_host_get_new_dev_for(const uint8_t *bdaddr, struct bt_dev **device);
 int32_t bt_host_get_active_dev(struct bt_dev **device);
 int32_t bt_host_get_hid_init_dev(struct bt_dev **device);
 int32_t bt_host_get_dev_from_bdaddr(uint8_t *bdaddr, struct bt_dev **device);

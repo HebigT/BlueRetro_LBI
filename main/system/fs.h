@@ -13,6 +13,7 @@
 #define CONFIG_FILE "/fs/config.bin"
 #define MEMORY_CARD_FILE "/fs/mc.bin"
 #define PWR_STATE_FILE "/fs/pwr_state.bin"
+#define PORT_MAP_FILE "/fs/port_map.bin"
 #define BITSTREAM_FILE "/fs/bitstream.bit"
 /* Per controller mappings are this prefix plus the address in hex. */
 #define CTRL_MAP_FILE_PFX "/fs/m_"

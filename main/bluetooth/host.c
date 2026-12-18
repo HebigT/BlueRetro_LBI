@@ -62,6 +62,33 @@ struct bt_hci_pkt bt_hci_pkt_tmp;
 
 static struct bt_host_link_keys bt_host_link_keys = {0};
 static struct bt_host_le_link_keys bt_host_le_link_keys = {0};
+
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+/* Device slot to controller address. wired_port_hdl() turns the slot index
+ * into the console port, so giving a controller back its slot gives it back
+ * its port. All zero is an unused entry. */
+struct bt_host_port_map {
+    uint8_t bdaddr[BT_MAX_DEV][6];
+} __packed;
+
+static struct bt_host_port_map bt_host_port_map = {0};
+#endif
+
+#if defined(CONFIG_BLUERETRO_FIXED_PORTS) || defined(CONFIG_BLUERETRO_PORT_RUMBLE)
+/* For spotting the moment each slot becomes a working controller. */
+static uint8_t bt_host_was_ready[BT_MAX_DEV] = {0};
+#endif
+
+#ifdef CONFIG_BLUERETRO_PORT_RUMBLE
+#define PORT_RUMBLE_START 0xFF
+#define PORT_RUMBLE_FIRST_WAIT 50   /* host task loops, ~20 ms each: 1 s */
+#define PORT_RUMBLE_GAP_WAIT 25     /* ~500 ms from one pulse to the next */
+#define PORT_RUMBLE_PULSE_US 200000
+
+static uint8_t port_rumble_left[BT_MAX_DEV] = {0};
+static uint8_t port_rumble_wait[BT_MAX_DEV] = {0};
+#endif
+
 static RingbufHandle_t txq_hdl;
 static struct bt_dev bt_dev_conf = {0};
 static struct bt_dev bt_dev[BT_MAX_DEV] = {0};
@@ -81,6 +108,16 @@ static int32_t bt_host_store_keys_on_file(struct bt_host_link_keys *data);
 static int32_t bt_host_load_le_keys_from_file(struct bt_host_le_link_keys *data);
 static int32_t bt_host_store_le_keys_on_file(struct bt_host_le_link_keys *data);
 static void bt_host_acl_hdlr(struct bt_hci_pkt *bt_hci_acl_pkt, uint32_t len);
+static uint32_t bt_host_bdaddr_is_set(const uint8_t *bdaddr);
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+static void bt_host_port_map_load(void);
+static void bt_host_port_map_store(void);
+static void bt_host_port_map_record(uint32_t slot, const uint8_t *bdaddr);
+static void bt_host_port_map_forget(const uint8_t *bdaddr);
+#endif
+#if defined(CONFIG_BLUERETRO_FIXED_PORTS) || defined(CONFIG_BLUERETRO_PORT_RUMBLE)
+static void bt_host_ready_edge_hdl(uint32_t slot, struct bt_dev *device);
+#endif
 static void bt_host_tx_pkt_ready(void);
 static int bt_host_rx_pkt(uint8_t *data, uint16_t len);
 static void bt_host_task(void *param);
@@ -178,6 +215,117 @@ static int32_t bt_host_store_le_keys_on_file(struct bt_host_le_link_keys *data) 
     }
     return ret;
 }
+
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+static void bt_host_port_map_load(void) {
+    FILE *file = fopen(PORT_MAP_FILE, "rb");
+
+    if (file == NULL) {
+        /* Nothing stored yet: every controller earns its port by being the
+         * first to work on it. */
+        memset(&bt_host_port_map, 0, sizeof(bt_host_port_map));
+        return;
+    }
+    if (fread((void *)&bt_host_port_map, sizeof(bt_host_port_map), 1, file) != 1) {
+        memset(&bt_host_port_map, 0, sizeof(bt_host_port_map));
+    }
+    fclose(file);
+}
+
+static void bt_host_port_map_store(void) {
+    FILE *file = fopen(PORT_MAP_FILE, "wb");
+
+    if (file == NULL) {
+        printf("# %s: failed to open file for writing\n", __FUNCTION__);
+        return;
+    }
+    fwrite((void *)&bt_host_port_map, sizeof(bt_host_port_map), 1, file);
+    fclose(file);
+}
+
+/* Only writes when something changed, which is the first time a controller
+ * works and when one is moved, never on an ordinary reconnect. */
+static void bt_host_port_map_record(uint32_t slot, const uint8_t *bdaddr) {
+    if (slot >= BT_MAX_DEV || bdaddr == NULL || !bt_host_bdaddr_is_set(bdaddr)) {
+        return;
+    }
+    if (memcmp(bt_host_port_map.bdaddr[slot], bdaddr, 6) == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+        if (memcmp(bt_host_port_map.bdaddr[i], bdaddr, 6) == 0) {
+            memset(bt_host_port_map.bdaddr[i], 0, 6);
+        }
+    }
+    memcpy(bt_host_port_map.bdaddr[slot], bdaddr, 6);
+    bt_host_port_map_store();
+
+    printf("# %s: %02X:%02X:%02X:%02X:%02X:%02X owns slot %lu\n", __FUNCTION__,
+        bdaddr[5], bdaddr[4], bdaddr[3], bdaddr[2], bdaddr[1], bdaddr[0], slot);
+    bt_mon_log(true, "%s: %02X:%02X:%02X:%02X:%02X:%02X owns slot %lu\n", __FUNCTION__,
+        bdaddr[5], bdaddr[4], bdaddr[3], bdaddr[2], bdaddr[1], bdaddr[0], slot);
+}
+
+static void bt_host_port_map_forget(const uint8_t *bdaddr) {
+    uint32_t changed = 0;
+
+    for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+        if (memcmp(bt_host_port_map.bdaddr[i], bdaddr, 6) == 0) {
+            memset(bt_host_port_map.bdaddr[i], 0, 6);
+            changed++;
+        }
+    }
+    if (changed) {
+        bt_host_port_map_store();
+    }
+}
+#endif /* CONFIG_BLUERETRO_FIXED_PORTS */
+
+#if defined(CONFIG_BLUERETRO_FIXED_PORTS) || defined(CONFIG_BLUERETRO_PORT_RUMBLE)
+/* Called every host task loop for every slot. */
+static void bt_host_ready_edge_hdl(uint32_t slot, struct bt_dev *device) {
+    uint8_t ready = atomic_test_bit(&device->flags, BT_DEV_HID_INIT_DONE) ? 1 : 0;
+
+    if (ready && !bt_host_was_ready[slot]) {
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+        bt_host_port_map_record(slot, bt_host_dev_bdaddr(device));
+#endif
+#ifdef CONFIG_BLUERETRO_PORT_RUMBLE
+        /* Wait before buzzing: some pads are still taking setup commands for
+         * a moment after init, and the port is only settled once the system
+         * manager has run its port pass. */
+        port_rumble_left[slot] = PORT_RUMBLE_START;
+        port_rumble_wait[slot] = PORT_RUMBLE_FIRST_WAIT;
+#endif
+    }
+    bt_host_was_ready[slot] = ready;
+
+#ifdef CONFIG_BLUERETRO_PORT_RUMBLE
+    if (!ready) {
+        port_rumble_left[slot] = 0;
+        return;
+    }
+    if (port_rumble_left[slot] == 0) {
+        return;
+    }
+    if (port_rumble_wait[slot]) {
+        port_rumble_wait[slot]--;
+        return;
+    }
+    if (port_rumble_left[slot] == PORT_RUMBLE_START) {
+        if (device->ids.out_idx < 0 || device->ids.out_idx >= (int32_t)hw_config.port_cnt) {
+            /* Connected but driving no port: nothing to announce. */
+            port_rumble_left[slot] = 0;
+            return;
+        }
+        port_rumble_left[slot] = device->ids.out_idx + 1;
+    }
+    adapter_toggle_fb(device->ids.out_idx, PORT_RUMBLE_PULSE_US, 0xFF, 0xFF);
+    port_rumble_left[slot]--;
+    port_rumble_wait[slot] = PORT_RUMBLE_GAP_WAIT;
+#endif
+}
+#endif
 
 static void bt_tx_task(void *param) {
     size_t packet_len;
@@ -290,6 +438,10 @@ static void bt_host_task(void *param) {
         for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
             struct bt_dev *device = &bt_dev[i];
             struct bt_data *bt_data = &bt_adapter.data[i];
+
+#if defined(CONFIG_BLUERETRO_FIXED_PORTS) || defined(CONFIG_BLUERETRO_PORT_RUMBLE)
+            bt_host_ready_edge_hdl(i, device);
+#endif
 
             /* The second half of the SDP channel config never arrived.
              * Ask anyway rather than wait for something that is not
@@ -642,6 +794,35 @@ int32_t bt_host_get_new_dev(struct bt_dev **device) {
     return -1;
 }
 
+/* Like bt_host_get_new_dev(), for a known address. With fixed ports a
+ * controller gets its own slot back if that is free, and a controller without
+ * one only takes slots no one else owns, so neither a new pad nor a phone that
+ * happens to connect can take a port that belongs to a pad that is off. */
+int32_t bt_host_get_new_dev_for(const uint8_t *bdaddr, struct bt_dev **device) {
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+    if (bdaddr && bt_host_bdaddr_is_set(bdaddr)) {
+        for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+            if (memcmp(bt_host_port_map.bdaddr[i], bdaddr, 6) == 0
+                    && !atomic_test_bit(&bt_dev[i].flags, BT_DEV_DEVICE_FOUND)) {
+                *device = &bt_dev[i];
+                return i;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
+        if (!bt_host_bdaddr_is_set(bt_host_port_map.bdaddr[i])
+                && !atomic_test_bit(&bt_dev[i].flags, BT_DEV_DEVICE_FOUND)) {
+            *device = &bt_dev[i];
+            return i;
+        }
+    }
+    /* Every free slot is someone's: better a borrowed port than none. */
+#else
+    (void)bdaddr;
+#endif
+    return bt_host_get_new_dev(device);
+}
+
 int32_t bt_host_get_active_dev(struct bt_dev **device) {
     for (uint32_t i = 0; i < BT_MAX_DEV; i++) {
         if (atomic_test_bit(&bt_dev[i].flags, BT_DEV_DEVICE_FOUND)) {
@@ -726,6 +907,9 @@ void bt_host_reset_dev(struct bt_dev *device) {
     return;
 
 reset_dev:
+    /* The memset below drops the timer handle while the timer may still be
+     * running, and it would then fire on whatever takes this slot next. */
+    bt_hci_disarm_conn_watchdog(device);
     adapter_init_buffer(dev_id);
     memset(bt_adapter.data[dev_id].raw_src_mappings, 0, sizeof(*bt_adapter.data[0].raw_src_mappings) * REPORT_MAX);
     memset(bt_adapter.data[dev_id].reports, 0, sizeof(bt_adapter.data[0].reports));
@@ -787,6 +971,9 @@ int32_t bt_host_init(void) {
 
     bt_host_load_keys_from_file(&bt_host_link_keys);
     bt_host_load_le_keys_from_file(&bt_host_le_link_keys);
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+    bt_host_port_map_load();
+#endif
 
     xTaskCreatePinnedToCore(&bt_host_task, "bt_host_task", 3072, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(&bt_fb_task, "bt_fb_task", 3072, NULL, 10, NULL, 0);
@@ -929,6 +1116,10 @@ int32_t bt_host_pair_forget(uint32_t idx) {
         bt_host_store_keys_on_file(&bt_host_link_keys);
     }
 
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+    bt_host_port_map_forget(bdaddr);
+#endif
+
     printf("# %s: forgot %02X:%02X:%02X:%02X:%02X:%02X\n", __FUNCTION__,
         bdaddr[5], bdaddr[4], bdaddr[3], bdaddr[2], bdaddr[1], bdaddr[0]);
     return 0;
@@ -941,6 +1132,10 @@ void bt_host_pair_forget_all(void) {
     memset(&bt_host_le_link_keys, 0, sizeof(bt_host_le_link_keys));
     bt_host_store_keys_on_file(&bt_host_link_keys);
     bt_host_store_le_keys_on_file(&bt_host_le_link_keys);
+#ifdef CONFIG_BLUERETRO_FIXED_PORTS
+    memset(&bt_host_port_map, 0, sizeof(bt_host_port_map));
+    bt_host_port_map_store();
+#endif
 
     printf("# %s: all pairings cleared\n", __FUNCTION__);
 }
